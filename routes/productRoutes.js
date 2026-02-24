@@ -9,18 +9,14 @@ const {
 
 const router = express.Router();
 
-const { protect } = require('../middleware/authMiddleware');
-const { authorize } = require('../middleware/roleMiddleware');
+const { protect, authorize } = require('../middleware/authMiddleware');
 
-router
-    .route('/')
-    .get(getProducts)
-    .post(protect, authorize('admin', 'vendor'), createProduct);
+router.get('/', getProducts);
+router.get('/:id', getProduct);
 
-router
-    .route('/:id')
-    .get(getProduct)
-    .put(protect, authorize('admin', 'vendor'), updateProduct)
-    .delete(protect, authorize('admin', 'vendor'), deleteProduct);
+// Admin only routes
+router.post('/', protect, authorize('admin'), createProduct);
+router.put('/:id', protect, authorize('admin'), updateProduct);
+router.delete('/:id', protect, authorize('admin'), deleteProduct);
 
 module.exports = router;

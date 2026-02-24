@@ -1,34 +1,28 @@
-const { AppDataSource } = require('../config/database');
+const User = require('../models/User');
+const Product = require('../models/Product');
+const Order = require('../models/Order');
 const asyncHandler = require('../middleware/asyncHandler');
 const ErrorResponse = require('../utils/errorHandler');
-
-// Helper to get repositories
-const getUserRepo = () => AppDataSource.getRepository('User');
-const getProductRepo = () => AppDataSource.getRepository('Product');
-const getOrderRepo = () => AppDataSource.getRepository('Order');
-const getVendorRepo = () => AppDataSource.getRepository('Vendor');
+const bcrypt = require('bcryptjs');
 
 // @desc    Get dashboard analytics
 // @route   GET /api/admin/analytics
 // @access  Private (Admin)
 exports.getAnalytics = asyncHandler(async (req, res, next) => {
-    const userRepo = getUserRepo();
-    const productRepo = getProductRepo();
-    const orderRepo = getOrderRepo();
+    const totalUsers = await User.countDocuments();
+    const totalProducts = await Product.countDocuments();
+    const totalOrders = await Order.countDocuments();
 
-    const [totalUsers, totalProducts, totalOrders] = await Promise.all([
-        userRepo.count(),
-        productRepo.count(),
-        orderRepo.count()
+    // Calculate total revenue from paid orders
+    const revenueData = await Order.aggregate([
+        { $match: { isPaid: true } },
+        {
+            $group: {
+                _id: null,
+                totalRevenue: { $sum: "$totalPrice" }
+            }
+        }
     ]);
-
-    // Get revenue data using query builder
-    const revenueData = await orderRepo
-        .createQueryBuilder('order')
-        .select('SUM(order.totalPrice)', 'totalRevenue')
-        .addSelect('SUM(order.totalCommission)', 'totalCommission')
-        .where('order.isPaid = :isPaid', { isPaid: true })
-        .getRawOne();
 
     res.status(200).json({
         success: true,
@@ -36,56 +30,8 @@ exports.getAnalytics = asyncHandler(async (req, res, next) => {
             users: totalUsers,
             products: totalProducts,
             orders: totalOrders,
-            revenue: parseFloat(revenueData.totalRevenue || 0),
-            commission: parseFloat(revenueData.totalCommission || 0)
+            revenue: revenueData.length > 0 ? revenueData[0].totalRevenue : 0
         }
-    });
-});
-
-// @desc    Manage Vendors (Approve/Reject)
-// @route   PUT /api/admin/vendors/:id/status
-// @access  Private (Admin)
-exports.updateVendorStatus = asyncHandler(async (req, res, next) => {
-    const { status } = req.body;
-    const vendorId = parseInt(req.params.id);
-
-    const vendorRepo = getVendorRepo();
-    const vendor = await vendorRepo.findOne({ where: { id: vendorId } });
-
-    if (!vendor) {
-        return next(new ErrorResponse('Vendor not found', 404));
-    }
-
-    const updatedVendor = await AppDataSource.manager.transaction(async (manager) => {
-        vendor.status = status;
-        const v = await manager.save(vendor);
-
-        if (status === 'active') {
-            await manager.update('User', { id: v.userId }, { role: 'vendor' });
-        }
-
-        return v;
-    });
-
-    res.status(200).json({
-        success: true,
-        data: updatedVendor
-    });
-});
-
-// @desc    Block/Unblock User
-// @route   PUT /api/admin/users/:id/block
-// @access  Private (Admin)
-exports.blockUser = asyncHandler(async (req, res, next) => {
-    const { isBlocked } = req.body;
-    const userId = parseInt(req.params.id);
-
-    const userRepo = getUserRepo();
-    await userRepo.update({ id: userId }, { isBlocked });
-
-    res.status(200).json({
-        success: true,
-        message: `User ${isBlocked ? 'blocked' : 'unblocked'} successfully`
     });
 });
 
@@ -93,16 +39,21 @@ exports.blockUser = asyncHandler(async (req, res, next) => {
 // @route   GET /api/admin/users
 // @access  Private (Admin)
 exports.getAllUsers = asyncHandler(async (req, res, next) => {
-    const userRepo = getUserRepo();
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || 20;
+    const skip = (page - 1) * limit;
 
-    const users = await userRepo.find({
-        order: { createdAt: 'DESC' },
-        take: 100
-    });
+    const total = await User.countDocuments();
+    const users = await User.find()
+        .sort('-createdAt')
+        .skip(skip)
+        .limit(limit);
 
     res.status(200).json({
         success: true,
         count: users.length,
+        page,
+        pages: Math.ceil(total / limit),
         data: users
     });
 });
@@ -111,17 +62,180 @@ exports.getAllUsers = asyncHandler(async (req, res, next) => {
 // @route   GET /api/admin/orders
 // @access  Private (Admin)
 exports.getAllOrders = asyncHandler(async (req, res, next) => {
-    const orderRepo = getOrderRepo();
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || 20;
+    const skip = (page - 1) * limit;
 
-    const orders = await orderRepo.find({
-        relations: ['user', 'orderItems'],
-        order: { createdAt: 'DESC' },
-        take: 100
-    });
+    const total = await Order.countDocuments();
+    const orders = await Order.find()
+        .populate('user', 'name email')
+        .sort('-createdAt')
+        .skip(skip)
+        .limit(limit);
 
     res.status(200).json({
         success: true,
         count: orders.length,
+        page,
+        pages: Math.ceil(total / limit),
         data: orders
+    });
+});
+
+// @desc    Block/Unblock User
+// @route   PUT /api/admin/users/:id/block
+// @access  Private (Admin)
+exports.blockUser = asyncHandler(async (req, res, next) => {
+    const { isBlocked } = req.body;
+
+    if (req.params.id === req.user._id.toString()) {
+        console.log('BLOCK DEBUG: Admin attempted to block self');
+        return next(new ErrorResponse('You cannot block your own account', 400));
+    }
+
+    const user = await User.findByIdAndUpdate(
+        req.params.id,
+        { isBlocked },
+        { new: true, runValidators: true }
+    );
+
+    if (!user) {
+        return next(new ErrorResponse('User not found', 404));
+    }
+
+    res.status(200).json({
+        success: true,
+        message: `User ${isBlocked ? 'blocked' : 'unblocked'} successfully`,
+        data: user
+    });
+});
+
+// @desc    Delete a User
+// @route   DELETE /api/admin/users/:id
+// @access  Private (Admin)
+exports.deleteUser = asyncHandler(async (req, res, next) => {
+    if (req.params.id === req.user._id.toString()) {
+        console.log('DELETE DEBUG: Admin attempted to delete self');
+        return next(new ErrorResponse('You cannot delete your own account', 400));
+    }
+
+    const user = await User.findByIdAndDelete(req.params.id);
+    if (!user) {
+        return next(new ErrorResponse('User not found', 404));
+    }
+
+    res.status(200).json({ success: true, message: 'User deleted successfully' });
+});
+
+// @desc    Update a User (name, email, role)
+// @route   PUT /api/admin/users/:id
+// @access  Private (Admin)
+exports.updateUser = asyncHandler(async (req, res, next) => {
+    const { name, email, role, avatar } = req.body;
+
+    const user = await User.findByIdAndUpdate(
+        req.params.id,
+        { name, email, role, avatar },
+        { new: true, runValidators: true }
+    );
+
+    if (!user) {
+        return next(new ErrorResponse('User not found', 404));
+    }
+
+    res.status(200).json({ success: true, data: user });
+});
+
+// @desc    Create a new user/admin by admin
+// @route   POST /api/admin/users
+// @access  Private (Admin)
+exports.createAdminUser = asyncHandler(async (req, res, next) => {
+    const { name, email, password, role } = req.body;
+
+    if (!name || !email || !password) {
+        return next(new ErrorResponse('Name, email, and password are required', 400));
+    }
+
+    const existing = await User.findOne({ email });
+    if (existing) {
+        return next(new ErrorResponse('A user with this email already exists', 400));
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(password, salt);
+
+    const user = await User.create({
+        name,
+        email,
+        password: hashedPassword,
+        role: role || 'user'
+    });
+
+    res.status(201).json({ success: true, data: user });
+});
+
+// @desc    Update Vendor Status (Mocking for now as Vendor model is shared with User)
+// @route   PUT /api/admin/vendors/:id/status
+// @access  Private (Admin)
+exports.updateVendorStatus = asyncHandler(async (req, res, next) => {
+    const { status } = req.body;
+
+    // In this implementation, vendors are users with role 'vendor'
+    const user = await User.findById(req.params.id);
+
+    if (!user) {
+        return next(new ErrorResponse('User not found', 404));
+    }
+
+    if (status === 'active') {
+        user.role = 'vendor';
+    }
+
+    await user.save();
+
+    res.status(200).json({
+        success: true,
+        data: user
+    });
+});
+
+// @desc    Update Order Status
+// @route   PUT /api/admin/orders/:id/status
+// @access  Private (Admin)
+exports.updateOrderStatus = asyncHandler(async (req, res, next) => {
+    const { status } = req.body;
+
+    const order = await Order.findById(req.params.id);
+
+    if (!order) {
+        return next(new ErrorResponse('Order not found', 404));
+    }
+
+    order.status = status;
+    if (status === 'Delivered') {
+        order.isDelivered = true;
+        order.deliveredAt = Date.now();
+    }
+
+    await order.save();
+
+    res.status(200).json({
+        success: true,
+        data: order
+    });
+});
+// @desc    Get single order details
+// @route   GET /api/admin/orders/:id
+// @access  Private (Admin)
+exports.getOrderById = asyncHandler(async (req, res, next) => {
+    const order = await Order.findById(req.params.id).populate('user', 'name email phone avatar');
+
+    if (!order) {
+        return next(new ErrorResponse('Order not found', 404));
+    }
+
+    res.status(200).json({
+        success: true,
+        data: order
     });
 });

@@ -7,8 +7,6 @@ router.post('/single', upload.single('image'), (req, res) => {
     if (!req.file) {
         return res.status(400).json({ success: false, message: 'No file uploaded' });
     }
-
-    // Construct public URL (assuming server serves 'public' statically)
     const fileUrl = `/uploads/${req.file.filename}`;
 
     res.json({

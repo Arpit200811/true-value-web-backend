@@ -1,206 +1,158 @@
-const { AppDataSource } = require('../config/database');
-const bcrypt = require('bcryptjs');
+const User = require('../models/User');
+const asyncHandler = require('../middleware/asyncHandler');
+const ErrorResponse = require('../utils/errorHandler');
 const jwt = require('jsonwebtoken');
 
+// Helper to generate token
 const generateToken = (id) => {
     return jwt.sign({ id }, process.env.JWT_SECRET, {
-        expiresIn: '30d',
+        expiresIn: process.env.JWT_EXPIRE || '30d'
     });
 };
 
-// Helper to get repositories
-const getUserRepo = () => AppDataSource.getRepository('User');
-const getAddressRepo = () => AppDataSource.getRepository('UserAddress');
-
-// @desc    Register a new user
+// @desc    Register user
 // @route   POST /api/auth/register
 // @access  Public
-const registerUser = async (req, res) => {
+exports.registerUser = asyncHandler(async (req, res, next) => {
+    console.log('REGISTER DEBUG: Body received:', req.body);
+    const { name, fullName, email, password, role } = req.body;
+
+    const userName = name || fullName;
+
+    if (!userName) {
+        return next(new ErrorResponse('Please add a name', 400));
+    }
+
+    // Check if user exists
+    const userExists = await User.findOne({ email });
+    if (userExists) {
+        return next(new ErrorResponse('User already exists', 400));
+    }
+
+    // Create user
     try {
-        const { fullName, email, password } = req.body;
-        const userRepo = getUserRepo();
-
-        const userExists = await userRepo.findOne({
-            where: { email },
-        });
-
-        if (userExists) {
-            return res.status(400).json({ message: 'User already exists' });
-        }
-
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(password, salt);
-
-        const user = userRepo.create({
-            name: fullName,
+        const user = await User.create({
+            name: userName,
             email,
-            password: hashedPassword,
+            password,
+            role: role || 'user'
         });
-
-        await userRepo.save(user);
 
         if (user) {
+            console.log(`✅ User registered: ${user.email}`);
             res.status(201).json({
-                _id: user.id,
+                success: true,
+                _id: user._id,
                 name: user.name,
                 email: user.email,
-                avatar: user.avatar,
-                token: generateToken(user.id),
+                role: user.role,
+                token: generateToken(user._id)
             });
-        } else {
-            res.status(400).json({ message: 'Invalid user data' });
         }
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ message: 'Server error' });
+    } catch (err) {
+        console.error(`❌ Registration failed for ${email}: ${err.message}`);
+        return next(err);
     }
-};
+});
 
-// @desc    Authenticate user & get token
+// @desc    Login user
 // @route   POST /api/auth/login
 // @access  Public
-const loginUser = async (req, res) => {
-    try {
-        const { email, password } = req.body;
-        const userRepo = getUserRepo();
+exports.loginUser = asyncHandler(async (req, res, next) => {
+    console.log('LOGIN DEBUG: Body received:', req.body);
+    const { email, password } = req.body;
 
-        const user = await userRepo.findOne({
-            where: { email },
-        });
-
-        if (user && (await bcrypt.compare(password, user.password))) {
-            res.json({
-                _id: user.id,
-                name: user.name,
-                email: user.email,
-                avatar: user.avatar,
-                token: generateToken(user.id),
-            });
-        } else {
-            res.status(401).json({ message: 'Invalid email or password' });
-        }
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ message: 'Server error' });
+    // Check for email and password
+    if (!email || !password) {
+        return next(new ErrorResponse('Please provide an email and password', 400));
     }
-};
 
-// @desc    Get user profile
+    // Check for user
+    const user = await User.findOne({ email }).select('+password');
+
+    if (!user) {
+        const count = await User.countDocuments();
+        console.log(`LOGIN DEBUG: User NOT found. Total users in DB: ${count}`);
+        return next(new ErrorResponse('Invalid credentials', 401));
+    }
+
+    console.log(`LOGIN DEBUG: User found. Comparing passwords...`);
+
+    // Check if password matches
+    const isMatch = await user.matchPassword(password);
+
+    if (!isMatch) {
+        return next(new ErrorResponse('Invalid credentials', 401));
+    }
+
+    // Check if user is blocked
+    if (user.isBlocked) {
+        return next(new ErrorResponse('Your account has been suspended. Please contact support.', 403));
+    }
+
+    res.status(200).json({
+        success: true,
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        token: generateToken(user._id)
+    });
+});
+
+// @desc    Get current user
 // @route   GET /api/auth/profile
 // @access  Private
-const getUserProfile = async (req, res) => {
-    try {
-        const userRepo = getUserRepo();
-        const addressRepo = getAddressRepo();
+exports.getProfile = asyncHandler(async (req, res, next) => {
+    const user = await User.findById(req.user.id);
 
-        const user = await userRepo.findOne({
-            where: { id: req.user.id },
-        });
-
-        if (user) {
-            // Get addresses separately
-            const addresses = await addressRepo.find({
-                where: { userId: user.id },
-            });
-
-            const { password, ...userWithoutPassword } = user;
-            res.json({ ...userWithoutPassword, addresses });
-        } else {
-            res.status(404).json({ message: 'User not found' });
-        }
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ message: 'Server error' });
+    if (!user) {
+        return next(new ErrorResponse('User not found', 404));
     }
-};
 
+    res.status(200).json({
+        success: true,
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+        avatar: user.avatar,
+        role: user.role,
+        phone: user.phone,
+        data: user
+    });
+});
 // @desc    Update user profile
 // @route   PUT /api/auth/profile
 // @access  Private
-const updateUserProfile = async (req, res) => {
-    try {
-        const userRepo = getUserRepo();
+exports.updateProfile = asyncHandler(async (req, res, next) => {
+    const fieldsToUpdate = {};
+    if (req.body.name) fieldsToUpdate.name = req.body.name;
+    if (req.body.email) fieldsToUpdate.email = req.body.email;
+    if (req.body.avatar) fieldsToUpdate.avatar = req.body.avatar;
+    if (req.body.phone) fieldsToUpdate.phone = req.body.phone;
 
-        const user = await userRepo.findOne({
-            where: { id: req.user.id },
-        });
+    const user = await User.findByIdAndUpdate(req.user.id, fieldsToUpdate, {
+        new: true,
+        runValidators: true
+    });
 
-        if (user) {
-            user.name = req.body.name || user.name;
-            user.email = req.body.email || user.email;
-            user.phone = req.body.phone || user.phone;
-            user.avatar = req.body.avatar || user.avatar;
-
-            if (req.body.password) {
-                const salt = await bcrypt.genSalt(10);
-                user.password = await bcrypt.hash(req.body.password, salt);
-            }
-
-            const updatedUser = await userRepo.save(user);
-
-            res.json({
-                _id: updatedUser.id,
-                name: updatedUser.name,
-                email: updatedUser.email,
-                phone: updatedUser.phone,
-                avatar: updatedUser.avatar,
-                role: updatedUser.role,
-                token: generateToken(updatedUser.id),
-            });
-        } else {
-            res.status(404).json({ message: 'User not found' });
-        }
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ message: 'Server error' });
-    }
-};
-
-// @desc    Update/Add addresses
+    res.status(200).json({
+        success: true,
+        data: user
+    });
+});
+// @desc    Update user addresses
 // @route   PUT /api/auth/addresses
 // @access  Private
-const updateUserAddresses = async (req, res) => {
-    try {
-        const { addresses } = req.body;
-        const addressRepo = getAddressRepo();
+exports.updateAddresses = asyncHandler(async (req, res, next) => {
+    const user = await User.findByIdAndUpdate(
+        req.user.id,
+        { addresses: req.body.addresses },
+        { new: true, runValidators: true }
+    );
 
-        // Use transaction to delete old and create new addresses
-        await AppDataSource.manager.transaction(async (manager) => {
-            // Delete existing addresses
-            await manager.delete('UserAddress', { userId: req.user.id });
-
-            // Create new addresses
-            const newAddresses = addresses.map(addr =>
-                manager.create('UserAddress', {
-                    userId: req.user.id,
-                    name: addr.name,
-                    address: addr.address,
-                    city: addr.city,
-                    state: addr.state,
-                    zipCode: addr.zipCode,
-                    country: addr.country || 'India',
-                    isDefault: addr.isDefault || false,
-                })
-            );
-
-            await manager.save(newAddresses);
-        });
-
-        const updatedAddresses = await addressRepo.find({
-            where: { userId: req.user.id },
-        });
-
-        res.json({ success: true, addresses: updatedAddresses });
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ message: 'Server error' });
-    }
-};
-
-module.exports = {
-    registerUser,
-    loginUser,
-    getUserProfile,
-    updateUserProfile,
-    updateUserAddresses,
-};
+    res.status(200).json({
+        success: true,
+        data: user
+    });
+});

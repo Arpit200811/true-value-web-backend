@@ -6,24 +6,24 @@ const errorHandler = (err, req, res, next) => {
     error.message = err.message;
 
     // Log to console for dev
-    console.error(err.stack);
+    console.error(`❌ Error stack: ${err.stack}`);
 
-    // TypeORM/Postgres Duplicate Key Error
-    if (err.code === '23505') {
+    // Mongoose bad ObjectId
+    if (err.name === 'CastError') {
+        const message = `Resource not found with id of ${err.value}`;
+        error = new ErrorResponse(message, 404);
+    }
+
+    // Mongoose duplicate key
+    if (err.code === 11000) {
         const message = 'Duplicate field value entered';
         error = new ErrorResponse(message, 400);
     }
 
-    // TypeORM Entity Not Found
-    if (err.name === 'EntityNotFoundError') {
-        const message = 'Resource not found';
-        error = new ErrorResponse(message, 404);
-    }
-
-    // TypeORM Query Failed (General)
-    if (err.name === 'QueryFailedError') {
-        // Handle specific query errors if needed, otherwise generic 400
-        if (!error.message) error.message = 'Database query failed';
+    // Mongoose validation error
+    if (err.name === 'ValidationError') {
+        const message = Object.values(err.errors).map(val => val.message);
+        error = new ErrorResponse(message, 400);
     }
 
     res.status(error.statusCode || 500).json({

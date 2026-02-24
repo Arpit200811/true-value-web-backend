@@ -1,47 +1,64 @@
 const jwt = require('jsonwebtoken');
-const { AppDataSource } = require('../config/database');
+const asyncHandler = require('./asyncHandler');
+const ErrorResponse = require('../utils/errorHandler');
+const User = require('../models/User');
 
-const protect = async (req, res, next) => {
+// Protect routes
+exports.protect = asyncHandler(async (req, res, next) => {
     let token;
 
     if (
         req.headers.authorization &&
         req.headers.authorization.startsWith('Bearer')
     ) {
-        try {
-            token = req.headers.authorization.split(' ')[1];
-
-            const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-            const userRepo = AppDataSource.getRepository('User');
-            const user = await userRepo.findOne({
-                where: { id: decoded.id },
-                relations: ['vendor']
-            });
-
-            if (!user) {
-                return res.status(401).json({ message: 'User not found' });
-            }
-
-            // Remove password and attach to req
-            const { password, ...userWithoutPassword } = user;
-            req.user = userWithoutPassword;
-
-            // If user is a vendor, attach vendorId
-            if (user.vendor) {
-                req.user.vendorId = user.vendor.id;
-            }
-
-            next();
-        } catch (error) {
-            console.error(error);
-            res.status(401).json({ message: 'Not authorized, token failed' });
-        }
+        // Set token from Bearer token in header
+        token = req.headers.authorization.split(' ')[1];
     }
+    // else if (req.cookies.token) {
+    //   token = req.cookies.token;
+    // }
 
+    // Make sure token exists
     if (!token) {
-        res.status(401).json({ message: 'Not authorized, no token' });
+        console.log('AUTH DEBUG: No token found in headers');
+        return next(new ErrorResponse('Not authorized to access this route', 401));
     }
-};
 
-module.exports = { protect };
+    try {
+        // Verify token
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+        req.user = await User.findById(decoded.id);
+
+        if (!req.user) {
+            console.log(`AUTH DEBUG: User NOT found in DB for ID: ${decoded.id}`);
+            return next(new ErrorResponse('User not found with this id', 404));
+        }
+
+        // Check if user is blocked
+        if (req.user.isBlocked) {
+            console.log(`AUTH DEBUG: User ${req.user.email} is blocked`);
+            return next(new ErrorResponse('Your account has been suspended. Please contact support.', 403));
+        }
+
+        next();
+    } catch (err) {
+        console.log(`AUTH DEBUG: Token verification failed: ${err.message}`);
+        return next(new ErrorResponse('Not authorized to access this route', 401));
+    }
+});
+
+// Grant access to specific roles
+exports.authorize = (...roles) => {
+    return (req, res, next) => {
+        if (!roles.includes(req.user.role)) {
+            return next(
+                new ErrorResponse(
+                    `User role ${req.user.role} is not authorized to access this route`,
+                    403
+                )
+            );
+        }
+        next();
+    };
+};
